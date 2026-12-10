@@ -2,10 +2,18 @@ name: Sync SIMET → Supabase
 
 on:
   schedule:
-    # 00:40 UTC = 21:40 de Brasília (UTC-3) do dia anterior, logo após o dia UTC
-    # fechar. O Actions costuma atrasar bastante este disparo: ver CLAUDE.md.
+    # RESERVA. O disparo principal vem do pg_cron do Supabase às 00:40 UTC
+    # (sql/004), via workflow_dispatch, porque este cron chega com horas de
+    # atraso ou nem chega: ver CLAUDE.md. Se o dia já estiver gravado quando
+    # ele chegar, o job sai sem coletar.
     - cron: '40 0 * * *'
-  workflow_dispatch:        # permite rodar manualmente também
+  workflow_dispatch:        # disparo do pg_cron/vigia e execução manual
+
+# O vigia pode disparar enquanto uma execução ainda roda; a segunda espera na
+# fila em vez de coletar em paralelo.
+concurrency:
+  group: sync-simet
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -32,6 +40,8 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          # só no disparo de reserva; o manual e o do vigia sempre coletam
+          SIMET_PULAR_SE_COMPLETO: ${{ github.event_name == 'schedule' && '1' || '' }}
 
       # Sem isto a falha é silenciosa: a API só guarda 24h, então um dia que
       # ninguém percebeu é um dia perdido em definitivo.

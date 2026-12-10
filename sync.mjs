@@ -4,7 +4,13 @@ const API_URL =
   "https://api.simet.nic.br/school-measures/v1/getLast24HoursMeasuresAllInep";
 const PAGE_SIZE = 1000; // teto da API: pedir mais devolve 1000 do mesmo jeito
 const CONCORRENCIA = 8; // acima disso o ganho satura, o gargalo é o backend
-const TENTATIVAS = 3;
+// De 17/11 a 01/12/2026 a coleta falhou todo dia com `fetch failed` nas
+// primeiras páginas: com 3 tentativas e 15 s de espera total, uma oscilação
+// de rede do SIMET derrubava o dia. 5 tentativas com espera dobrando dão 75 s.
+const TENTATIVAS = 5;
+// Sem teto, uma requisição pendurada só morreria no timeout do job (75 min).
+// Uma página leva de 1 a 12 s.
+const TIMEOUT_REQUISICAO_MS = 120_000;
 // O lote é fechado por orçamento de bytes, não por número de linhas: com o
 // detalhe, uma escola pode pesar 59 KB e outra 400 bytes, então contar linhas
 // não diz quanto o request vai pesar. O teto de linhas é só um segundo freio.
@@ -90,6 +96,11 @@ function compararTupla(a, b) {
   return 0;
 }
 
+// "fetch failed" sozinho não diz nada; a causa (ECONNRESET, timeout de
+// conexão, DNS...) fica em e.cause e é o que permite saber de quem é o problema
+const descreverErro = (e) =>
+  e.cause ? `${e.message} (${e.cause.code ?? e.cause.message})` : e.message;
+
 // Mesmo padrão de retry para a coleta e para a gravação. O upsert não tinha
 // nenhum: um 5xx transitório no meio dos lotes matava o job e o dia junto,
 // já que a API só guarda 24h.
@@ -100,9 +111,9 @@ async function comTentativas(descricao, executar) {
     } catch (e) {
       if (tentativa === TENTATIVAS)
         throw new Error(
-          `${descricao} falhou após ${TENTATIVAS} tentativas: ${e.message}`
+          `${descricao} falhou após ${TENTATIVAS} tentativas: ${descreverErro(e)}`
         );
-      await new Promise((r) => setTimeout(r, 5000 * tentativa));
+      await new Promise((r) => setTimeout(r, 5000 * 2 ** (tentativa - 1)));
     }
   }
 }
@@ -114,7 +125,9 @@ async function buscarPagina(pagina, incluirTotal = false) {
     (incluirTotal ? "&include_total=true" : "");
 
   return comTentativas(`página ${pagina}`, async () => {
-    const res = await fetch(url);
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(TIMEOUT_REQUISICAO_MS),
+    });
     const corpo = await res.text();
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${corpo.slice(0, 150)}`);
 
@@ -194,8 +207,44 @@ if (horasDesdeEndTime >= 24) {
 if (horasDesdeEndTime > 20) {
   console.warn(
     `Atenção: faltam apenas ${(24 - horasDesdeEndTime).toFixed(1)}h para o dia ` +
-      `${DIA_ALVO} sair do ar. A coleta leva ~30 min.`
+      `${DIA_ALVO} sair do ar. A coleta leva de 8 a 30 min.`
   );
+}
+
+// Só o disparo de reserva (o `schedule` do GitHub, que chega horas depois)
+// liga isto: quando ele chega, o pg_cron normalmente já gravou o dia, e
+// recoletar só gastaria 8 min e embaralharia ~0,01% das medições (a paginação
+// da API não é estável). O critério é o mesmo de simet_dia_completo() no
+// sql/004: agregada com linhas e detalhe com pelo menos as mesmas linhas.
+if (process.env.SIMET_PULAR_SE_COMPLETO === "1" && !DRY_RUN) {
+  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+  const contar = async (tabela) => {
+    const { count, error } = await sb
+      .from(tabela)
+      .select("*", { count: "exact", head: true })
+      .eq("dia", DIA_ALVO);
+    if (error) throw new Error(`${tabela}: ${error.message}`);
+    return count;
+  };
+  try {
+    const [agregada, detalhe] = await Promise.all([
+      contar(TABELA),
+      contar(TABELA_DETALHE),
+    ]);
+    if (agregada > 0 && detalhe >= agregada) {
+      console.log(
+        `${DIA_ALVO} já está gravado (${agregada} escolas nas duas tabelas). ` +
+          `Nada a fazer.`
+      );
+      process.exit(0);
+    }
+    console.log(
+      `${DIA_ALVO} incompleto (agregada ${agregada}, detalhe ${detalhe}); coletando.`
+    );
+  } catch (e) {
+    // na dúvida, coleta: recoletar custa 8 min, não coletar pode custar o dia
+    console.warn(`Não consegui verificar o dia (${e.message}); coletando.`);
+  }
 }
 
 const primeira = await buscarPagina(1, true);

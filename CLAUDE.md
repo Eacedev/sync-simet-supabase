@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## O que é
 
-Job de sincronização diária: lê as medições de conectividade das escolas na API pública do SIMET/NIC.br, agrega por escola e faz upsert no Supabase. O repositório são [sync.mjs](sync.mjs) (o job), [.github/workflows/sync.yml](.github/workflows/sync.yml) (o agendamento) e [sql/](sql/), que guarda o DDL que não vive em lugar nenhum além do Supabase — a estrutura das tabelas e a rotina de retenção do detalhe. Nada em `sql/` roda sozinho; é documentação executável.
+Job de sincronização diária: lê as medições de conectividade das escolas na API pública do SIMET/NIC.br, agrega por escola e faz upsert no Supabase. O repositório são [sync.mjs](sync.mjs) (o job), [.github/workflows/sync.yml](.github/workflows/sync.yml) (o agendamento) e [sql/](sql/), que guarda o DDL que não vive em lugar nenhum além do Supabase — a estrutura das tabelas, a rotina de retenção do detalhe e o disparo/vigia do job pelo `pg_cron`. Nada em `sql/` roda sozinho; é documentação executável (já aplicada no banco).
 
 A documentação técnica para humanos está em [docs/medicoes-simet.md](docs/medicoes-simet.md): estrutura das tabelas, fluxo, exemplos de consulta e as decisões de arquitetura com os números que as sustentam. Este arquivo aqui é o guia de manutenção; aquele explica o funcionamento e como consumir os dados. Ao mudar o comportamento do job, atualize os dois.
 
@@ -19,7 +19,7 @@ $env:SUPABASE_KEY = "<service_role_key>"
 node sync.mjs
 ```
 
-Em produção roda pelo GitHub Actions, com `SUPABASE_URL` e `SUPABASE_KEY` vindo dos secrets do repositório. O workflow também aceita `workflow_dispatch` (execução manual pela aba Actions).
+Em produção roda pelo GitHub Actions, com `SUPABASE_URL` e `SUPABASE_KEY` vindo dos secrets do repositório, disparado por `workflow_dispatch` a partir do `pg_cron` do Supabase (ver [Agendamento](#agendamento)). O mesmo `workflow_dispatch` serve para execução manual pela aba Actions.
 
 ### Variáveis de ambiente opcionais
 
@@ -30,6 +30,7 @@ Existem porque a coleta completa leva ~30 minutos e grava direto na tabela de pr
 | `SIMET_DRY_RUN=1` | Coleta e agrega normalmente, imprime uma linha de exemplo e **não grava** no Supabase (nem exige credenciais) |
 | `SIMET_MAX_PAGINAS=N` | Para depois de N páginas. Use junto com o dry-run; sozinho produziria médias incompletas |
 | `SIMET_END_TIME` | Sobrescreve o `end_time`. Serve para recuperar o dia anterior ou inspecionar outro recorte |
+| `SIMET_PULAR_SE_COMPLETO=1` | Antes de coletar, conta as linhas do `DIA_ALVO` nas duas tabelas e sai se o dia já estiver completo (mesmo critério de `simet_dia_completo()` no [sql/004](sql/004_disparo_e_vigia_sync.sql)). O workflow liga só no `schedule` de reserva; se a contagem falhar, coleta assim mesmo |
 | `SIMET_TABELA` | Grava em outra tabela (padrão `medicoes_simet`); o detalhe segue junto, em `<SIMET_TABELA>_detalhe`. Existe porque o dry-run **não** exercita o upsert, que é onde moram os riscos reais — payload, tipos e cache de schema do PostgREST. Crie as duas espelho (`create table X (like medicoes_simet including all)` e `create table X_detalhe (like medicoes_simet_detalhe including all)`) antes de mexer na gravação |
 
 ```powershell
@@ -40,7 +41,7 @@ $env:SIMET_DRY_RUN = "1"; $env:SIMET_MAX_PAGINAS = "12"; node sync.mjs
 
 1. Calcula `end_time` na **meia-noite UTC do dia da execução** e `DIA_ALVO` como o dia anterior. Aborta cedo se o `end_time` já estiver a 24h ou mais no passado, caso em que a API devolveria vazio.
 2. Sonda `page=1` com `include_total=true` para obter `total_rows`, e deriva o número de páginas de `total_rows / PAGE_SIZE`.
-3. Pagina o restante com `CONCORRENCIA` requisições simultâneas, reusando o mesmo `end_time`. Cada página tem 3 tentativas com backoff; se alguma esgotar, o job aborta **sem gravar nada** — um dia com páginas faltando produziria médias silenciosamente erradas.
+3. Pagina o restante com `CONCORRENCIA` requisições simultâneas, reusando o mesmo `end_time`. Cada página tem 5 tentativas com espera dobrando a partir de 5 s (75 s no total) e timeout de 2 min por requisição; se alguma esgotar, o job aborta **sem gravar nada** — um dia com páginas faltando produziria médias silenciosamente erradas.
 4. Agrupa por `(co_entidade, dia)` **retendo as medições individuais**, uma tupla-array por medição. São ~508 mil por dia e custam ~119 MB de heap, contra os 16 GB do runner. Já foi soma-e-contagem incremental; passou a reter porque mediana e percentil exigem os valores, e porque o detalhe do dia é gravado.
 5. Descarta medições sem `vel_download_mbps` **ou** sem `vel_upload_mbps`, e as que não pertencem ao `DIA_ALVO`.
 6. Ordena as medições de cada escola por horário, calcula média, mediana, p10 e p90 e faz upsert em **duas** tabelas, ambas com `onConflict: "co_entidade,dia"` e ambas com **uma linha por escola/dia**: os agregados em `medicoes_simet` e as medições individuais num único campo `jsonb` em `medicoes_simet_detalhe`.
@@ -51,7 +52,8 @@ Consequências ao mexer nisso:
 - As chaves do objeto montado no passo 6 são exatamente as colunas da tabela. Adicionar um campo exige criar a coluna antes, senão o lote inteiro falha. É também o que impede os metadados de paginação (`total_rows`, `total_pages`, `end_time`), que vêm embutidos em cada registro da API, de vazarem para o banco.
 - **O filtro por `DIA_ALVO` é uma trava de segurança, não um detalhe.** Com o `end_time` na meia-noite ele nunca descarta nada, mas impede que uma execução com janela deslocada grave a linha de outro dia com uma média parcial — sobrescrevendo, via upsert, um dia que já estava completo.
 - Os metadados (`nome_provedor`, `tipo`, `agent_id`, `asn`) vêm da medição **mais recente** do grupo, escolhida comparando `horario_medicao` com desempate por `agent_id`. Não dependa da ordem de chegada das páginas: com concorrência ela varia, e o desempate existe justamente para que ela não decida nada.
-- Um erro em qualquer lote do upsert chama `process.exit(1)` — os lotes anteriores já foram gravados, não há transação nem rollback. Reexecutar é seguro por ser upsert idempotente sobre o mesmo `end_time`. Cada lote tem 3 tentativas antes de desistir.
+- Um erro em qualquer lote do upsert chama `process.exit(1)` — os lotes anteriores já foram gravados, não há transação nem rollback. Reexecutar é seguro por ser upsert idempotente sobre o mesmo `end_time`. Cada lote tem as mesmas 5 tentativas antes de desistir.
+- O vigia (`simet_dia_completo()`) considera o dia gravado quando a agregada tem linhas **e** o detalhe tem pelo menos o mesmo número. Isso só funciona porque a agregada é gravada inteira antes do detalhe começar; inverter a ordem das gravações quebra o critério.
 - Os lotes são fechados por **orçamento de bytes** (~1 MB, teto de 250 linhas), não por número fixo de linhas. Com o detalhe, uma escola pode pesar 59 KB e outra 400 bytes, então contar linhas não diz quanto o request vai pesar.
 
 ### A tabela `medicoes_simet_detalhe`
@@ -97,28 +99,49 @@ Séries paralelas alinhadas por índice — o item `i` de cada série é a mesma
 
 ## Agendamento
 
-O horário desejado é **21:40 de Brasília**, logo após o dia UTC fechar (21:00 BRT). Como o cron do GitHub Actions é sempre em UTC e o Brasil não usa mais horário de verão (UTC-3 fixo), isso é `40 0 * * *`.
+O horário desejado é **21:40 de Brasília**, logo após o dia UTC fechar (21:00 BRT): **00:40 UTC** (o Brasil não usa mais horário de verão, UTC-3 fixo). O `end_time` cai na meia-noite UTC daquele mesmo dia e o `DIA_ALVO` é o dia UTC anterior, recém-fechado. Sobram ~23h de margem antes de o dia sair do ar.
 
-Disparando às 00:40 UTC, o `end_time` cai na meia-noite UTC daquele mesmo dia e o `DIA_ALVO` é o dia UTC anterior, recém-fechado. Sobram ~23h de margem antes de o dia sair do ar, contra ~32 min de coleta.
+**Quem dispara é o `pg_cron` do Supabase**, não o cron do Actions — ver [sql/004](sql/004_disparo_e_vigia_sync.sql). Duas entradas em `cron.job`, ambas chamando `simet_vigia()`:
 
-### O cron é "não antes de", não um horário
-
-**O Actions atrasa este workflow em horas, e o atraso varia.** Medido nas execuções reais:
-
-| Cron | Execuções | Atraso |
+| Job | Cron (UTC) | Papel |
 |---|---|---|
-| `00 23 * * *` (23:00 UTC) | 00:38, 00:48, 00:52, 01:01 UTC | 1h38 – 2h01 |
-| `40 2 * * *` (02:40 UTC) | 08:59, 09:00 UTC | ~6h20 |
+| `simet-sync-disparo` | `40 0 * * *` | disparo principal |
+| `simet-sync-vigia` | `0 3,7,12,18,21 * * *` | redispara se o dia anterior estiver incompleto; a partir das 12h também abre issue `sync-simet` |
 
-Foi isso que fez o job aparecer rodando às 06:00 BRT com um cron ajustado para 23:40 BRT. Não adianta "compensar" o atraso adiantando o cron: ele não é estável.
+`simet_vigia()` checa o **resultado** (o dia está nas duas tabelas?) e não a execução, então disparo perdido, coleta que falhou e gravação interrompida têm o mesmo remédio: disparar de novo. A checagem das 07h existe para o dia estar gravado antes dos `REFRESH` das matviews às 08h UTC. As funções ficam em `public` com `execute` revogado de `anon`/`authenticated` — sem isso qualquer um com a anon key dispararia o workflow via `/rpc`.
 
-Isso não corrompe dados. O `end_time` é derivado da meia-noite UTC e não do relógio do runner, então um atraso de 6h coleta exatamente o mesmo dia. O que o atraso consome é a margem de 24h da retenção — só vira problema perto de 23h, o que nunca se aproximou.
+O disparo usa um token do GitHub guardado no Vault como `github_token_sync_simet` (fine-grained, só este repositório, Actions e Issues em leitura e escrita). **O vencimento desse token é o ponto fraco**: vencido, o disparo e o alerta do vigia param juntos, sem aviso. Um 401/403 em `net._http_response` é o sintoma.
 
-Se o horário exato passar a importar, o cron do Actions não serve: seria preciso um agendador externo (pg_cron no próprio Supabase, ou um serviço de cron) chamando a API do GitHub para disparar o `workflow_dispatch`.
+O `schedule` do workflow (`40 0 * * *`) fica como **reserva**, caso o `pg_cron` pare. Ele roda com `SIMET_PULAR_SE_COMPLETO=1`, então quando chega horas depois com o dia já gravado, sai sem coletar. O workflow tem `concurrency: sync-simet` sem cancelamento: um redisparo durante uma execução entra na fila.
 
-O job tem `timeout-minutes: 75`. A coleta real levou **32 min** em 30/09/2026 e o volume cresce, então os 45 min iniciais deixavam pouca folga.
+### Por que o cron do Actions não serve como disparo principal
 
-Em caso de falha, um passo com `if: failure()` abre uma issue com a label `sync-simet` e o link do log. Se já houver uma issue aberta com essa label, ele comenta nela em vez de abrir outra, para uma sequência de falhas não virar uma enxurrada. Isso exige `permissions: issues: write` no workflow. O alerta existe porque a perda é silenciosa e a janela de recuperação é de um dia só; se o time preferir receber em Slack ou Teams, troque o corpo desse passo por um POST ao webhook, mantendo o `if: failure()`.
+**O `schedule` do Actions não tem horário garantido, e piorou com o tempo.** Medido nas execuções reais:
+
+| Cron | Período | Atraso |
+|---|---|---|
+| `00 23 * * *` | set/2026 | 1h38 – 2h01 |
+| `40 2 * * *` | set/2026 | ~6h20 |
+| `40 0 * * *` | 25/10 – 30/11/2026 | 4h30 – 9h45, crescendo |
+| `40 0 * * *` | 01/12 e 10/12/2026 | ~16h e ~14h |
+| `40 0 * * *` | 02/12 – 08/12/2026 | **nenhum disparo** |
+
+Os disparos que não chegam são o pior caso: o alerta do workflow (`if: failure()`) não roda, e o dia se perde em silêncio. Foi o que aconteceu de 01/12 a 07/12. O `workflow_dispatch` não passa por essa fila e começa em segundos.
+
+Atraso não corrompe dados: o `end_time` é derivado da meia-noite UTC e não do relógio do runner, então qualquer execução dentro do dia seguinte coleta exatamente o mesmo dia.
+
+### O buraco de 16/11 a 07/12/2026
+
+Esses 22 dias **não estão no banco e não são recuperáveis pela API** (testado em 10/12/2026). Duas causas em sequência:
+
+- **16/11 a 30/11**: o job rodou e falhou todo dia com `fetch failed` nas primeiras páginas — oscilação de rede do SIMET. Eram 3 tentativas com 15 s de espera no total; virou 5 tentativas e 75 s, e o log passou a mostrar a causa (`e.cause`).
+- **01/12 a 07/12**: o `schedule` não disparou.
+
+Quem consome os dados precisa saber que esse intervalo é ausência de coleta, não ausência de medição.
+
+O job tem `timeout-minutes: 75`. A coleta real levou **32 min** em 30/09/2026 e o volume cresce, então os 45 min iniciais deixavam pouca folga. Em dezembro/2026 a API ficou mais rápida (~1 s por página) e a coleta caiu para **~8 min**; o teto continua valendo caso ela volte a ficar lenta.
+
+Em caso de falha, um passo com `if: failure()` abre uma issue com a label `sync-simet` e o link do log. Esse alerta só cobre o job que roda e falha; o que nem roda é coberto pela issue do vigia. Se já houver uma issue aberta com essa label, ele comenta nela em vez de abrir outra, para uma sequência de falhas não virar uma enxurrada. Isso exige `permissions: issues: write` no workflow. O alerta existe porque a perda é silenciosa e a janela de recuperação é de um dia só; se o time preferir receber em Slack ou Teams, troque o corpo desse passo por um POST ao webhook, mantendo o `if: failure()`.
 
 ### Números de uma execução real (30/09/2026, dia alvo 29/09)
 

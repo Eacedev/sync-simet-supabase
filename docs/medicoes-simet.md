@@ -140,12 +140,13 @@ Garantias do formato:
 
 ```mermaid
 flowchart TD
-    A["GitHub Actions<br/>cron 40 0 * * *"] --> B["Calcula end_time =<br/>meia-noite UTC de hoje<br/>DIA_ALVO = ontem"]
+    P["pg_cron no Supabase<br/>00:40 UTC + vigia"] -->|workflow_dispatch| A["GitHub Actions"]
+    A --> B["Calcula end_time =<br/>meia-noite UTC de hoje<br/>DIA_ALVO = ontem"]
     B --> C{"end_time a<br/>menos de 24h?"}
     C -->|não| X["Aborta: dia<br/>irrecuperável"]
     C -->|sim| D["Sonda página 1 com<br/>include_total=true"]
-    D --> E["Pagina o restante<br/>8 requisições simultâneas<br/>3 tentativas por página"]
-    E --> F{"Alguma página<br/>falhou 3x?"}
+    D --> E["Pagina o restante<br/>8 requisições simultâneas<br/>5 tentativas por página"]
+    E --> F{"Alguma página<br/>falhou 5x?"}
     F -->|sim| Y["Aborta sem gravar nada"]
     F -->|não| G["Agrupa por co_entidade<br/>retendo cada medição"]
     G --> H["Ordena por horário<br/>calcula média, mediana,<br/>p10 e p90"]
@@ -167,7 +168,9 @@ deslizaria durante os ~30 min de coleta e os registros trocariam de página.
 
 **2. Paginação.** A API responde HTTP 500 sem paginação (o volume passou do que ela
 serializa de uma vez). São ~521 páginas de 1000 registros, buscadas com **8 requisições
-simultâneas**. Cada página tem 3 tentativas com backoff crescente.
+simultâneas**. Cada página tem 5 tentativas, com espera dobrando a partir de 5 s (75 s no
+total), e um timeout de 2 min por requisição. Eram 3 tentativas e 15 s; de 17/11 a 01/12/2026
+isso não aguentou as oscilações de rede do SIMET (`fetch failed`) e 15 dias foram perdidos.
 
 Se alguma página esgotar as tentativas, **o job aborta sem gravar nada** — um dia com
 páginas faltando produziria médias silenciosamente erradas, o que é pior que não ter o dia.
@@ -361,13 +364,37 @@ custo das 9 colunas de percentil.
 
 ### Agendamento
 
-GitHub Actions, cron `40 0 * * *` (00:40 UTC = 21:40 de Brasília), logo após o dia UTC fechar.
-Também aceita execução manual pela aba Actions (`workflow_dispatch`).
+O job roda no GitHub Actions, mas **quem dispara é o `pg_cron` do Supabase**
+([sql/004](../sql/004_disparo_e_vigia_sync.sql)), chamando a API do GitHub
+(`workflow_dispatch`) às **00:40 UTC = 21:40 de Brasília**, logo após o dia UTC fechar.
 
-**O cron do Actions é "não antes de", não um horário.** Atrasos de 1 a 6 horas são normais e
-variáveis. Isso **não corrompe dados**: o `end_time` deriva da meia-noite UTC, não do relógio
-do runner, então um atraso de 6h coleta exatamente o mesmo dia. O que o atraso consome é a
-margem da janela de 24h — que nunca chegou perto de acabar.
+**Por que não o cron do próprio Actions.** O `schedule` do GitHub não tem horário garantido.
+Medido de outubro a dezembro de 2026: o disparo das 00:40 UTC chegava de 4h30 a 16h depois, e
+de 02/12 a 08/12 não chegou nenhum — dias perdidos sem nenhum alerta, porque o alerta do
+workflow só dispara quando ele roda. O `workflow_dispatch` começa em segundos.
+
+**O vigia.** O mesmo `pg_cron` roda `simet_vigia()` às 03, 07, 12, 18 e 21h UTC. Ele confere
+o **resultado**, não a execução: se o dia anterior não estiver completo nas duas tabelas,
+dispara a coleta de novo. A partir das 12h UTC também abre uma issue `sync-simet`. A checagem
+das 07h garante o dia gravado antes dos `REFRESH` das matviews (08h UTC).
+
+| Horário UTC | Horário BRT | Ação |
+|---|---|---|
+| 00:40 | 21:40 (véspera) | disparo principal |
+| 03:00, 07:00 | 00:00, 04:00 | dispara de novo se o dia estiver incompleto |
+| 12:00, 18:00, 21:00 | 09:00, 15:00, 18:00 | idem; às 12h e 21h também abre issue |
+
+O `schedule` do workflow (`40 0 * * *`) continua como **reserva**, para o caso de o `pg_cron`
+parar. Quando ele chega com o dia já gravado, o job sai sem coletar
+(`SIMET_PULAR_SE_COMPLETO`). Execuções simultâneas entram em fila (`concurrency`).
+
+**Dependência: um token do GitHub no Vault do Supabase** (`github_token_sync_simet`), com
+permissão de Actions e Issues só neste repositório. **Se o token vencer, o disparo e o alerta
+do vigia param juntos** e sobra só a reserva atrasada. Instruções de criação e troca no fim
+do [sql/004](../sql/004_disparo_e_vigia_sync.sql).
+
+Atraso não corrompe dados: o `end_time` deriva da meia-noite UTC, não do relógio do runner,
+então qualquer execução dentro do dia seguinte coleta exatamente o mesmo dia.
 
 ### Variáveis de ambiente
 
@@ -378,6 +405,7 @@ margem da janela de 24h — que nunca chegou perto de acabar.
 | `SIMET_MAX_PAGINAS=N` | para depois de N páginas; use junto com o dry-run |
 | `SIMET_END_TIME` | sobrescreve o `end_time`; recupera o dia anterior |
 | `SIMET_TABELA` | grava em outra tabela; o detalhe vai para `<valor>_detalhe` |
+| `SIMET_PULAR_SE_COMPLETO=1` | sai sem coletar se o dia já estiver gravado; o workflow liga só no `schedule` |
 
 ```powershell
 # inspeção rápida, sem gravar
@@ -387,10 +415,25 @@ $env:SIMET_DRY_RUN = "1"; $env:SIMET_MAX_PAGINAS = "6"; node sync.mjs
 ### Recuperação de falha
 
 O job falhando abre uma issue com a label `sync-simet` (ou comenta na já aberta, para uma
-sequência de falhas não virar enxurrada).
+sequência de falhas não virar enxurrada). O vigia abre a sua própria issue quando o dia
+continua faltando a partir das 12h UTC — é o alerta que cobre o caso de o job nem rodar.
 
 **A janela de recuperação é de um dia só.** Enquanto a meia-noite alvo estiver a menos de
-24h, basta rodar o workflow manualmente. Passado isso, não há backfill — os dados somem.
+24h, o vigia tenta sozinho, e também dá para rodar o workflow manualmente. Passado isso, não
+há backfill — os dados somem. Testado em 10/12/2026: `end_time` com mais de 24h devolve `{}`,
+e parâmetros como `start_time` ou `dia` são ignorados. Os dias **16/11 a 07/12/2026 não estão
+na base** e só poderiam vir do NIC.br por outro canal.
+
+Para ver o que o vigia fez:
+
+```sql
+select j.jobname, d.status, d.return_message, d.start_time
+  from cron.job_run_details d join cron.job j using (jobid)
+ where j.jobname like 'simet-sync-%' order by d.start_time desc limit 10;
+
+-- resposta do GitHub ao disparo: 204 = aceito, 401/403 = token vencido ou sem permissão
+select status_code, content, created from net._http_response order by created desc limit 5;
+```
 
 Reexecutar é sempre seguro: o upsert é idempotente sobre o mesmo `end_time`.
 
@@ -404,11 +447,12 @@ O detalhe é purgado aos 180 dias por um job mensal do `pg_cron`
 | Arquivo | Papel |
 |---|---|
 | [sync.mjs](../sync.mjs) | o job inteiro |
-| [.github/workflows/sync.yml](../.github/workflows/sync.yml) | agendamento e alerta de falha |
+| [.github/workflows/sync.yml](../.github/workflows/sync.yml) | execução, agendamento de reserva e alerta de falha |
 | [sql/000](../sql/000_estrutura_antes_20260930.sql) | estrutura da tabela antes da mudança |
 | [sql/001](../sql/001_detalhe_e_percentis.sql) | migração do detalhe e dos percentis |
 | [sql/002](../sql/002_retencao_detalhe_180d.sql) | rotina de retenção |
 | [sql/003](../sql/003_vw_vectra_expor_medicoes.sql) | view do cliente expondo o detalhe |
+| [sql/004](../sql/004_disparo_e_vigia_sync.sql) | disparo pelo `pg_cron` e vigia |
 
 Não há `package.json`, build, lint nem testes. A dependência `@supabase/supabase-js` é
 instalada pelo workflow antes de rodar o script. Node 22, ESM, `fetch` nativo.
