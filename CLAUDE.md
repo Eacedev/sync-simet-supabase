@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Job de sincronização diária: lê as medições de conectividade das escolas na API pública do SIMET/NIC.br, agrega por escola e faz upsert no Supabase. O repositório são [sync.mjs](sync.mjs) (o job), [.github/workflows/sync.yml](.github/workflows/sync.yml) (o agendamento) e [sql/](sql/), que guarda o DDL que não vive em lugar nenhum além do Supabase — a estrutura das tabelas, a rotina de retenção do detalhe e o disparo/vigia do job pelo `pg_cron`. Nada em `sql/` roda sozinho; é documentação executável (já aplicada no banco).
 
+Há também uma rotina vizinha, independente do `sync.mjs`: a Edge Function [supabase/functions/sync-simet](supabase/functions/sync-simet/index.ts), que grava em `simet_sem_medicao` as escolas sem medição. Ver [A rotina `simet_sem_medicao`](#a-rotina-simet_sem_medicao).
+
 A documentação técnica para humanos está em [docs/medicoes-simet.md](docs/medicoes-simet.md): estrutura das tabelas, fluxo, exemplos de consulta e as decisões de arquitetura com os números que as sustentam. Este arquivo aqui é o guia de manutenção; aquele explica o funcionamento e como consumir os dados. Ao mudar o comportamento do job, atualize os dois.
 
 Não há `package.json`, build, lint nem testes. A dependência `@supabase/supabase-js` é instalada ad-hoc pelo workflow (`npm install @supabase/supabase-js`) antes de rodar `node sync.mjs`.
@@ -157,6 +159,23 @@ Salvos: 80155/80155
 ```
 
 Nenhuma medição foi descartada por pertencer a outro dia, o que confirma o alinhamento da janela.
+
+## A rotina `simet_sem_medicao`
+
+A Edge Function `sync-simet` ([fonte](supabase/functions/sync-simet/index.ts)) chama `getLast24HoursMissingInepEACE` e grava a lista de escolas sem medição em `simet_sem_medicao`, com `data_ref = ontem` (dia UTC). Não tem relação com o `sync.mjs` além da API e do banco. O código aqui é cópia do que está publicado: **o deploy é pelo Supabase** (`supabase functions deploy sync-simet` ou pelo painel), não por este repositório.
+
+| Job (`pg_cron`) | Cron (UTC) | Papel |
+|---|---|---|
+| `sync-simet-diario` | `0 12 * * *` | chama a função via `simet_chamar_sem_medicao()` |
+| `simet-sem-medicao-vigia` | `0 13,14 * * *` | se `data_ref = ontem` não existe: às 13h chama de novo, às 14h abre issue `sync-simet` |
+
+Ver [sql/005](sql/005_sem_medicao_lotes_e_vigia.sql). Pontos que já custaram dados:
+
+- **Gravar em lotes de 1000.** O PostgREST corta qualquer comando em **8 s** (`statement_timeout` do role `authenticator`). As ~7.500 linhas num upsert só custavam 2,4 s com o banco ocioso e passavam de 8 s sob a carga das 12h UTC: falhou de forma intermitente de 17/11 a 10/12/2026.
+- **`ignoreDuplicates: true`** (`ON CONFLICT DO NOTHING`): a linha só tem a chave, não há o que atualizar.
+- **A chamada tem `timeout_milliseconds := 60000`.** Com os 5 s padrão do pg_net, a resposta (a função leva ~30 s) nunca era registrada e o cron marcava sucesso mesmo com a função devolvendo 500. Agora o status real fica em `net._http_response`.
+- Havia duas UNIQUE idênticas em `(co_entidade, data_ref)`; a duplicada foi removida.
+- **`data_ref` não é exatamente o dia.** A função roda às 12h UTC e o endpoint devolve as últimas 24h (12h de ontem às 12h de hoje), mas grava como `ontem`. Mudar isso altera o significado da tabela para as views `vw_escolas_*_sem_medicao_*`; não foi mexido.
 
 ## API do SIMET
 

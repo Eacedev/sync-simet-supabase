@@ -453,6 +453,8 @@ O detalhe é purgado aos 180 dias por um job mensal do `pg_cron`
 | [sql/002](../sql/002_retencao_detalhe_180d.sql) | rotina de retenção |
 | [sql/003](../sql/003_vw_vectra_expor_medicoes.sql) | view do cliente expondo o detalhe |
 | [sql/004](../sql/004_disparo_e_vigia_sync.sql) | disparo pelo `pg_cron` e vigia |
+| [sql/005](../sql/005_sem_medicao_lotes_e_vigia.sql) | rotina vizinha `simet_sem_medicao`: chamada e vigia |
+| [supabase/functions/sync-simet](../supabase/functions/sync-simet/index.ts) | Edge Function que grava `simet_sem_medicao` (cópia; o deploy é pelo Supabase) |
 
 Não há `package.json`, build, lint nem testes. A dependência `@supabase/supabase-js` é
 instalada pelo workflow antes de rodar o script. Node 22, ESM, `fetch` nativo.
